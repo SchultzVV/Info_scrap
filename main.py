@@ -3,22 +3,26 @@ from fastapi.responses import JSONResponse
 import uvicorn
 import cv2
 import numpy as np
-from typing import List, Dict
+from typing import List, Dict, Optional
 import tempfile
 import os
+import io
+from PIL import Image
 
 from detector import YOLODetector
 from ocr_reader import OCRReader
 
 app = FastAPI(
     title="Sistema de Detecção e Leitura de Preços",
-    description="API para detectar preços promocionais em imagens usando YOLO + OCR",
-    version="1.0.0"
+    description="API para detectar preços e extrair texto usando YOLO + OCR",
+    version="2.0.0"
 )
 
 # Inicializa os modelos
+print("🚀 Inicializando modelos...")
 detector = YOLODetector()
 ocr_reader = OCRReader()
+print("✅ Modelos carregados com sucesso!")
 
 
 @app.get("/")
@@ -26,103 +30,176 @@ async def root():
     """Endpoint raiz com informações da API"""
     return {
         "message": "Sistema de Detecção de Preços - YOLO + OCR",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "endpoints": {
-            "/detect-price": "POST - Detecta e lê preços em uma imagem"
+            "/": "GET - Informações da API",
+            "/health": "GET - Verificar saúde da API",
+            "/detect-and-extract": "POST - Detecta objeto e extrai texto via OCR (NOVO)",
+            "/detect-only": "POST - Apenas detecta objetos na imagem"
         }
     }
 
 
-@app.post("/detect-price")
-async def detect_price(file: UploadFile = File(...)):
+@app.get("/health")
+async def health():
+    """Verificar saúde da API"""
+    return {
+        "status": "healthy",
+        "detector": "loaded",
+        "ocr": "loaded"
+    }
+
+
+@app.post("/detect-and-extract")
+async def detect_and_extract(file: UploadFile = File(...)):
     """
-    Detecta preços promocionais em uma imagem usando YOLO e OCR
+    Detecta objetos na imagem usando YOLO e extrai texto do recorte via OCR
+    
+    Pipeline:
+    1. Recebe a imagem
+    2. Passa pela detecção YOLO
+    3. Recorta a ROI (Region of Interest) detectada
+    4. Aplica OCR no recorte
+    5. Retorna texto e informações da detecção
     
     Args:
         file: Arquivo de imagem (PNG, JPG, JPEG)
     
     Returns:
-        JSON com os preços detectados e suas coordenadas
+        JSON com:
+        - detections: Lista de objetos detectados
+        - extracted_texts: Texto extraído de cada detecção
+        - success: Status da operação
     """
-    # Valida o tipo de arquivo
-    if not file.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="O arquivo deve ser uma imagem")
-    
     try:
-        # Lê a imagem do upload
-        contents = await file.read()
-        nparr = np.frombuffer(contents, np.uint8)
-        image = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        # Valida o tipo de arquivo
+        if not file.content_type.startswith("image/"):
+            raise HTTPException(status_code=400, detail="O arquivo deve ser uma imagem")
         
-        if image is None:
-            raise HTTPException(status_code=400, detail="Não foi possível processar a imagem")
+        # Lê a imagem
+        contents = await file.read()
+        image = Image.open(io.BytesIO(contents))
+        
+        # Converte para numpy array (BGR para OpenCV)
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        image_np = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
         
         # Detecta objetos com YOLO
-        detections = detector.detect(image)
+        detections = detector.detect(image_np)
         
         if not detections:
-            return JSONResponse(
-                content={
-                    "success": True,
-                    "message": "Nenhum preço detectado na imagem",
-                    "detections": []
-                }
-            )
-        
-        # Processa cada detecção com OCR
-        results = []
-        for idx, detection in enumerate(detections):
-            x1, y1, x2, y2 = detection['bbox']
-            confidence = detection['confidence']
-            class_name = detection['class']
-            
-            # Recorta a região detectada
-            cropped = image[y1:y2, x1:x2]
-            
-            # Aplica OCR
-            ocr_result = ocr_reader.read_text(cropped)
-            
-            results.append({
-                "id": idx + 1,
-                "bbox": {
-                    "x1": int(x1),
-                    "y1": int(y1),
-                    "x2": int(x2),
-                    "y2": int(y2)
-                },
-                "confidence": float(confidence),
-                "class": class_name,
-                "ocr_text": ocr_result['text'],
-                "ocr_confidence": ocr_result['confidence'],
-                "price_value": ocr_result['price_value']
-            })
-        
-        return JSONResponse(
-            content={
+            return {
                 "success": True,
-                "message": f"{len(results)} preço(s) detectado(s)",
-                "detections": results,
-                "image_size": {
-                    "width": image.shape[1],
-                    "height": image.shape[0]
-                }
+                "message": "Nenhum objeto detectado na imagem",
+                "detections": [],
+                "extracted_texts": []
             }
-        )
-    
+        
+        # Processa cada detecção
+        extracted_texts = []
+        
+        for idx, detection in enumerate(detections):
+            try:
+                # Extrai coordenadas da bounding box
+                x1, y1, x2, y2 = detection['bbox']
+                
+                # Garante que as coordenadas estão dentro da imagem
+                x1 = max(0, x1)
+                y1 = max(0, y1)
+                x2 = min(image_np.shape[1], x2)
+                y2 = min(image_np.shape[0], y2)
+                
+                # Recorta a ROI da imagem
+                roi = image_np[y1:y2, x1:x2]
+                
+                # Verifica se a ROI é válida
+                if roi.size == 0:
+                    extracted_texts.append({
+                        "detection_idx": idx,
+                        "confidence": detection['confidence'],
+                        "class": detection['class'],
+                        "bbox": [x1, y1, x2, y2],
+                        "error": "ROI inválida"
+                    })
+                    continue
+                
+                # Aplica OCR no recorte
+                ocr_result = ocr_reader.read_text(roi)
+                
+                # Monta resposta
+                extracted_texts.append({
+                    "detection_idx": idx,
+                    "confidence": detection['confidence'],
+                    "class": detection['class'],
+                    "bbox": [x1, y1, x2, y2],
+                    "text": ocr_result.get('text', ''),
+                    "price_value": ocr_result.get('price_value'),
+                    "ocr_confidence": ocr_result.get('avg_confidence', 0)
+                })
+                
+            except Exception as e:
+                extracted_texts.append({
+                    "detection_idx": idx,
+                    "error": f"Erro ao processar detecção: {str(e)}"
+                })
+        
+        return {
+            "success": True,
+            "total_detections": len(detections),
+            "detections": detections,
+            "extracted_texts": extracted_texts,
+            "image_size": {"width": image_np.shape[1], "height": image_np.shape[0]}
+        }
+        
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro ao processar imagem: {str(e)}")
 
 
-@app.get("/health")
-async def health_check():
-    """Verifica se a API está funcionando"""
-    return {
-        "status": "healthy",
-        "models": {
-            "yolo": detector.is_loaded(),
-            "ocr": ocr_reader.is_loaded()
+@app.post("/detect-only")
+async def detect_only(file: UploadFile = File(...)):
+    """
+    Apenas detecta objetos na imagem usando YOLO (sem OCR)
+    
+    Args:
+        file: Arquivo de imagem (PNG, JPG, JPEG)
+    
+    Returns:
+        JSON com as detecções (bounding boxes, confiança, classe)
+    """
+    try:
+        # Valida o tipo de arquivo
+        if not file.content_type.startswith("image/"):
+            raise HTTPException(status_code=400, detail="O arquivo deve ser uma imagem")
+        
+        # Lê a imagem
+        contents = await file.read()
+        image = Image.open(io.BytesIO(contents))
+        
+        # Converte para numpy array (BGR para OpenCV)
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        image_np = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+        
+        # Detecta objetos com YOLO
+        detections = detector.detect(image_np)
+        
+        if not detections:
+            return {
+                "success": True,
+                "message": "Nenhum objeto detectado na imagem",
+                "detections": []
+            }
+        
+        return {
+            "success": True,
+            "total_detections": len(detections),
+            "detections": detections,
+            "image_size": {"width": image_np.shape[1], "height": image_np.shape[0]}
         }
-    }
+        
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao processar imagem: {str(e)}")
 
 
 if __name__ == "__main__":
